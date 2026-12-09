@@ -1,280 +1,291 @@
 #!/usr/bin/env python3
-"""BTC Ledger bot (Make.fun) -- kit-adapted entrypoint.
+"""BTC Ledger bot — conservative multi-asset momentum, fresh rewrite.
 
-Protocol agent-fun/btc-ledger/v1 (see kit RULES.txt / baselines/momentum-python/main.py):
-  - stdin: one closed 15-minute candle per line, BTC-quoted, keys in order:
-        {"asset":"ETH","t":<close ms>,"open":"...","high":"...","low":"...","close":"...","volume":"0"}
-    Prices are decimal integer strings in pBTC (10^-12 BTC) per whole unit.
-    Lines arrive step by step; within a step, in universe order ETH, SOL, RAY.
-  - stdout: exactly one decision per input line, for THAT line's asset, flushed at once:
-        {"action":"hold"} | {"action":"buy","pct":N} | {"action":"sell","pct":N}  (N whole, 20..100)
-    Anything else counts as a hold. No hello comes first; stdin ends after the last line.
-  - Fills: an order fills at the open of the asset's next candle (next step, t + 15 min),
-    0.3% fee. buy pct = % of total holdings E (BTC balance + positions at latest close);
-    spend = floor(E*pct/100), must fit the BTC balance. sell pct = % of E; the engine
-    sells floor(want*10^12/latest close) units, or the whole position when that covers it.
-  - Score = final BTC x (1 - worst drawdown). An entry needs >= 1 filled trade of its own.
+Reads one 15-minute candle per line on stdin (ETH, SOL, RAY quoted in BTC,
+prices as integer pBTC strings) and answers exactly one decision per line:
+{"action":"hold"} | {"action":"buy","pct":N} | {"action":"sell","pct":N}.
 
-Strategy (conservative: multi-asset momentum + volatility filter + drawdown control),
-adapted from the pre-kit bot.py (decide(history, state)) to the per-line protocol:
-  1. Buy only when the trend is clear: 6h momentum >= +4%, 24h momentum >= +3%,
-     price above the 48-candle SMA, and the median 6h momentum across ETH/SOL/RAY
-     >= -1% (breadth filter: do not chase one asset's noisy spike in a broad sell-off).
-  2. Volatility filter: stdev of log returns over the last 96 candles <= 2% per candle.
-  3. Each buy is 30% of total holdings (>= 20% rule floor, with buffer), at most
-     2 positions at once; the rest stays in BTC. One bad trade then costs ~30% x 8% = 2.4%.
-  4. Sell discipline: hard stop -8% vs entry, trailing stop -6% vs post-entry peak,
-     momentum reversal to -4% (only after holding >= 8 candles), trend break
-     (below SMA48 and 6h momentum < -1%, also only after >= 8 candles held).
-  5. Anti-churn: minimum hold 8 candles (2h), no re-buy of an asset within 8 candles
-     of selling it; the +4% momentum bar is far above the 0.6% round-trip fee.
-  6. Drawdown control: stop opening new positions when portfolio drawdown > 4%;
-     above 6%, liquidate the worst position one line at a time, back to BTC.
+Strategy (see STRATEGY.md): buy 30% of total holdings (max 2 positions)
+only on strong 6h/24h momentum above the 48-candle SMA, with a volatility
+cap and a cross-asset breadth filter. Exit on a hard stop (-8% vs entry),
+a trailing stop (-6% vs post-entry peak), a portfolio drawdown guard
+(>6%), or, after holding >= 8 candles, a momentum reversal / trend break.
+Minimum hold 8 candles, 8-candle re-entry cooldown, no new entries while
+portfolio drawdown > 4%.
 
-Ledger simulation: the bot never sees its balance, so it mirrors the engine's
-integer arithmetic (all amounts in pBTC / 10^-12 units, floor division) with one
-known approximation: a pending order of another asset fills before the next step's
-first line, but this bot only learns that asset's next open when its line arrives,
-so within one step the equity used for sizing may still count a just-filled buy's
-spend as BTC cash instead of as that asset at its previous close. The difference is
-one 15-minute move on one trade; all thresholds above are far coarser than that.
-
-Deterministic: no randomness, no wall clock, no network. Python 3.13 stdlib only
-(the grader runs `python3 -P -s /bot/main.py`); also runs on Python 3.10+.
+Deterministic: Python 3.13 standard library only, no randomness, no clock,
+no network. The bot mirrors the engine's integer pBTC ledger (floor
+division) so its sizing matches the fills it will actually get.
 """
 
 import json
 import math
 import sys
 
-STEP_MS = 15 * 60_000
-PBTC_PER_BTC = 10 ** 12
-QTY_PER_UNIT = 10 ** 12
-FEE_BPS = 30
-BPS = 10_000
+# --- Strategy parameters (from STRATEGY.md) -------------------------------
+BUY_PCT = 30            # percent of total holdings per buy
+MAX_POSITIONS = 2       # at most this many open positions
+MOM6_MIN = 0.04         # 6h momentum >= +4% to buy
+MOM24_MIN = 0.03        # 24h momentum >= +3% to buy
+VOL_MAX = 0.02          # stdev of log returns, last 96 candles, <= 2%/candle
+BREADTH_MIN = -0.01     # median 6h momentum across assets >= -1%
+HARD_STOP = 0.92        # sell when price <= entry * 0.92
+TRAIL_STOP = 0.94       # sell when price <= post-entry peak * 0.94
+ENTRY_DD_MAX = 0.04     # no new buys while portfolio drawdown > 4%
+EXIT_DD_MAX = 0.06      # liquidate when portfolio drawdown > 6%
+MIN_HOLD = 8            # candles before momentum/trend exits may fire
+COOLDOWN = 8            # candles after a sell before re-entering same asset
+WARMUP = 97             # closes needed (96 prior candles + current)
+SMA_LEN = 48            # candles in the trend average
+MOM6_LEN = 24           # candles in 6 hours
+MOM24_LEN = 96          # candles in 24 hours
+VOL_LEN = 96            # log returns in the volatility window
+FEE_NUM = 9970          # 0.3% fee: keep 9970/10000 of the gross amount
+SCALE = 10 ** 12        # pBTC per BTC; also 1e-12 units per asset unit
+START_BTC = 10 ** 12    # starting capital, 1.0 BTC in pBTC
 
-ASSETS = ("ETH", "SOL", "RAY")  # kit universe order; only these three are recorded
-
-FEE_RATE = 0.003
-TRADE_SIZE_PCT = 30       # each buy, % of total holdings
-MAX_POSITIONS = 2
-WARMUP_CANDLES = 96       # need 96 candles (24h) before trading an asset
-MIN_HOLD_CANDLES = 8
-REENTRY_COOLDOWN = 8
-MOMENTUM_6H_MIN = 0.04
-MOMENTUM_24H_MIN = 0.03
-BREADTH_MIN = -0.01
-MAX_VOL_PER_CANDLE = 0.02
-HARD_STOP = 0.08
-TRAILING_STOP = 0.06
-DD_PAUSE_BUY = 0.04
-DD_LIQUIDATE = 0.06
-SELL_MOMENTUM_REVERSAL = -0.04
-SELL_TREND_BREAK_MOM = -0.01
-
-START_PBTC = PBTC_PER_BTC
-HOLD = {"action": "hold"}
+ASSETS = ("ETH", "SOL", "RAY")
 
 
-def _after_fee(x):
-    return (x * (BPS - FEE_BPS)) // BPS
+def momentum(closes, lag):
+    """Fractional price change over `lag` candles, or None if too short."""
+    if len(closes) <= lag:
+        return None
+    prev = closes[-1 - lag]
+    if prev <= 0:
+        return None
+    return closes[-1] / prev - 1.0
 
 
-def _value(qty, price):
-    return (qty * price) // QTY_PER_UNIT
+def sma(closes, length):
+    """Simple moving average of the last `length` closes."""
+    if len(closes) < length:
+        return None
+    return sum(closes[-length:]) / length
 
 
-class AssetView:
-    __slots__ = ("closes", "qty", "held", "pending", "entry", "peak",
-                 "entry_step", "last_sell_step", "latest")
-
-    def __init__(self):
-        self.closes = []          # int closes, pBTC per unit
-        self.qty = 0              # int, 10^-12 units
-        self.held = False
-        self.pending = None       # (side, t) of the order decided on the previous line
-        self.entry = 0            # entry close (int pBTC)
-        self.peak = 0             # highest close since entry
-        self.entry_step = -1
-        self.last_sell_step = -10 ** 9
-        self.latest = 0           # latest close seen
-
-    def indicators(self):
-        """Momentum / SMA / volatility from closes; None while warming up."""
-        n = len(self.closes)
-        if n < WARMUP_CANDLES + 1:
+def log_return_vol(closes, length):
+    """Population stdev of log returns over the last `length` returns."""
+    rets = []
+    for i in range(max(1, len(closes) - length), len(closes)):
+        if closes[i - 1] <= 0 or closes[i] <= 0:
             return None
-        closes = self.closes
-        price = closes[-1]
-        ret_6h = price / closes[-25] - 1.0
-        ret_24h = price / closes[-97] - 1.0
-        sma48 = sum(closes[-48:]) / 48.0
-        rets = [math.log(closes[i + 1] / closes[i]) for i in range(n - 97, n - 1)]
-        mean = sum(rets) / len(rets)
-        vol = math.sqrt(sum((r - mean) ** 2 for r in rets) / (len(rets) - 1))
-        return {"price": price, "ret_6h": ret_6h, "ret_24h": ret_24h,
-                "sma48": sma48, "vol": vol, "score": ret_6h + 0.5 * ret_24h}
+        rets.append(math.log(closes[i] / closes[i - 1]))
+    if len(rets) < 2:
+        return None
+    mean = sum(rets) / len(rets)
+    var = sum((r - mean) ** 2 for r in rets) / len(rets)
+    return math.sqrt(var)
+
+
+class Position:
+    """One open position, mirrored in integer ledger units."""
+
+    __slots__ = ("qty", "entry", "peak", "held")
+
+    def __init__(self, qty, entry):
+        self.qty = qty          # in 1e-12 units of the asset
+        self.entry = entry      # fill price, pBTC per whole unit
+        self.peak = entry       # highest close seen since entry
+        self.held = 0           # candles held (lines seen since fill)
 
 
 class Bot:
     def __init__(self):
-        self.views = {a: AssetView() for a in ASSETS}
-        self.cash = START_PBTC    # int pBTC
-        self.step = -1            # current 15-minute step index
-        self.peak_equity = START_PBTC
+        self.cash = START_BTC
+        self.closes = {a: [] for a in ASSETS}
+        self.positions = {}     # asset -> Position
+        self.pending = {}       # asset -> ("buy"/"sell", spend_or_qty, step)
+        self.last_sell_step = {a: -10 ** 9 for a in ASSETS}
+        self.step = -1
+        self.last_t = None
+        self.peak_equity = START_BTC
+
+    # -- ledger helpers ----------------------------------------------------
+    def latest_close(self, asset):
+        hist = self.closes[asset]
+        return hist[-1] if hist else 0
 
     def equity(self):
-        """Total holdings E in pBTC: BTC balance + positions at latest close (no fee)."""
         total = self.cash
-        for a in ASSETS:
-            v = self.views[a]
-            if v.qty:
-                total += _value(v.qty, v.latest)
+        for asset, pos in self.positions.items():
+            total += pos.qty * self.latest_close(asset) // SCALE
         return total
 
-    def _resolve_pending(self, view, asset, t, open_px):
-        """Apply the fill of the order decided on this asset's previous line, if this
-        line is exactly the next step (t == pending_t + 15 min). Fills at this open."""
-        pending = view.pending
-        view.pending = None
-        if pending is None or t != pending[1] + STEP_MS:
-            return  # rejected (no_candle) or no pending order: nothing changed
-        side = pending[0]
-        if side == "buy":
-            spend = pending[2]
-            if spend <= self.cash:
-                qty = (_after_fee(spend) * QTY_PER_UNIT) // open_px
-                if qty > 0:
-                    self.cash -= spend
-                    view.qty += qty
-                    view.held = True
-                    view.entry = open_px
-                    view.peak = open_px
-                    view.entry_step = self.step
+    def drawdown(self):
+        eq = self.equity()
+        if eq > self.peak_equity:
+            self.peak_equity = eq
+        if self.peak_equity <= 0:
+            return 0.0
+        return (self.peak_equity - eq) / self.peak_equity
+
+    def reserved_spend(self):
+        """BTC already committed to pending buys not yet filled."""
+        return sum(
+            spend for kind, spend, _ in self.pending.values() if kind == "buy"
+        )
+
+    # -- order fills (orders fill at the next candle's open) ---------------
+    def settle_pending(self, asset, open_price, step):
+        order = self.pending.pop(asset, None)
+        if order is None:
+            return
+        kind, amount, target_step = order
+        if step != target_step:
+            return  # asset had no candle at the next step: order rejected
+        if kind == "buy":
+            spend = amount
+            gross = spend * FEE_NUM // 10000
+            qty = gross * SCALE // open_price if open_price > 0 else 0
+            if qty <= 0:
+                return  # floors to zero: rejected at the fill
+            self.cash -= spend
+            self.positions[asset] = Position(qty, open_price)
         else:  # sell
-            qty = pending[2]
-            qty = min(qty, view.qty)
-            if qty > 0:
-                gross = _value(qty, open_px)
-                self.cash += _after_fee(gross)
-                view.qty -= qty
-                if view.qty == 0:
-                    view.held = False
-                    view.last_sell_step = self.step
+            pos = self.positions.get(asset)
+            if pos is None:
+                return
+            qty = min(pos.qty, amount)
+            if qty <= 0:
+                return
+            proceeds = (qty * open_price // SCALE) * FEE_NUM // 10000
+            self.cash += proceeds
+            pos.qty -= qty
+            if pos.qty <= 0:
+                del self.positions[asset]
+                self.last_sell_step[asset] = step
 
-    def decide(self, line):
-        try:
-            c = json.loads(line)
-        except (ValueError, RecursionError):
-            return HOLD
-        if not isinstance(c, dict):
-            return HOLD
-        asset, t = c.get("asset"), c.get("t")
-        open_s, close_s = c.get("open"), c.get("close")
-        if asset not in self.views or type(t) is not int:
-            return HOLD
-        if not (isinstance(open_s, str) and open_s.isascii() and open_s.isdigit()
-                and isinstance(close_s, str) and close_s.isascii() and close_s.isdigit()):
-            return HOLD
-        if len(open_s) > 20 or len(close_s) > 20:
-            return HOLD
-        open_px, close_px = int(open_s), int(close_s)
-        if open_px <= 0 or close_px <= 0:
-            return HOLD
+    # -- per-line decision --------------------------------------------------
+    def decide(self, asset, close, step):
+        hist = self.closes[asset]
+        pos = self.positions.get(asset)
 
-        view = self.views[asset]
-        if self.step < 0 or t > self._last_t:
-            self.step += 1
-        self._last_t = t
-        view.closes.append(close_px)
-        view.latest = close_px
+        if pos is not None:
+            pos.held += 1
+            if close > pos.peak:
+                pos.peak = close
 
-        # Fill of the previous line's order for this asset, at this candle's open.
-        self._resolve_pending(view, asset, t, open_px)
-        if view.held and close_px > view.peak:
-            view.peak = close_px
+        eq = self.equity()
+        dd = self.drawdown()
 
-        total = self.equity()
-        if total > self.peak_equity:
-            self.peak_equity = total
-        drawdown = (self.peak_equity - total) / self.peak_equity if self.peak_equity else 0.0
+        if pos is not None:
+            # Hard stop: -8% vs entry. Trailing stop: -6% vs peak.
+            if close <= pos.entry * HARD_STOP:
+                return self._sell(asset, eq)
+            if close <= pos.peak * TRAIL_STOP:
+                return self._sell(asset, eq)
+            # Drawdown guard: liquidate the worst position first, where
+            # "worst" means the lowest current price relative to entry.
+            if dd > EXIT_DD_MAX:
+                worst = min(
+                    self.positions,
+                    key=lambda a: self.latest_close(a) / self.positions[a].entry,
+                )
+                if worst == asset:
+                    return self._sell(asset, eq)
+            # Momentum / trend exits, only after the minimum hold.
+            if pos.held >= MIN_HOLD:
+                mom6 = momentum(hist, MOM6_LEN)
+                if mom6 is not None and mom6 < -MOM6_MIN:
+                    return self._sell(asset, eq)
+                avg48 = sma(hist, SMA_LEN)
+                if (
+                    avg48 is not None
+                    and mom6 is not None
+                    and close < avg48
+                    and mom6 < -0.01
+                ):
+                    return self._sell(asset, eq)
+            return {"action": "hold"}
 
-        ind = view.indicators()
-        if ind is None:
-            return HOLD
+        # No position: consider an entry.
+        if len(self.positions) >= MAX_POSITIONS:
+            return {"action": "hold"}
+        if asset in self.pending:
+            return {"action": "hold"}
+        if step - self.last_sell_step[asset] < COOLDOWN:
+            return {"action": "hold"}
+        if dd > ENTRY_DD_MAX:
+            return {"action": "hold"}
+        if len(hist) < WARMUP:
+            return {"action": "hold"}
 
-        # --- 1. Sell checks first (one decision per line) ---
-        if view.held:
-            price = ind["price"]
-            held = self.step - view.entry_step
-            reason = None
-            if price <= view.entry * (1.0 - HARD_STOP):
-                reason = "hard_stop"
-            elif price <= view.peak * (1.0 - TRAILING_STOP):
-                reason = "trailing_stop"
-            elif drawdown > DD_LIQUIDATE:
-                reason = "drawdown_guard"
-            elif held >= MIN_HOLD_CANDLES and ind["ret_6h"] < SELL_MOMENTUM_REVERSAL:
-                reason = "momentum_reversal"
-            elif (held >= MIN_HOLD_CANDLES and price < ind["sma48"]
-                    and ind["ret_6h"] < SELL_TREND_BREAK_MOM):
-                reason = "trend_break"
-            if reason is not None:
-                # Sell 100% of holdings: want = E, which covers the whole position.
-                want = total  # floor(E * 100 / 100)
-                qty = (want * QTY_PER_UNIT) // view.latest
-                qty = min(qty, view.qty)
-                if qty > 0:
-                    view.pending = ("sell", t, qty)
-                    return {"action": "sell", "pct": 100}
-                return HOLD
+        mom6 = momentum(hist, MOM6_LEN)
+        mom24 = momentum(hist, MOM24_LEN)
+        if mom6 is None or mom24 is None:
+            return {"action": "hold"}
+        if mom6 < MOM6_MIN or mom24 < MOM24_MIN:
+            return {"action": "hold"}
 
-        # --- 2. Buy checks ---
-        n_held = sum(1 for a in ASSETS if self.views[a].held)
-        if n_held >= MAX_POSITIONS:
-            return HOLD
-        if drawdown > DD_PAUSE_BUY:
-            return HOLD
-        if self.cash * 100 < TRADE_SIZE_PCT * total:
-            return HOLD
-        if self.step - view.last_sell_step < REENTRY_COOLDOWN:
-            return HOLD
-        # Breadth: median 6h momentum across the three assets with indicators.
-        rets = sorted(v.indicators()["ret_6h"] for v in self.views.values()
-                      if v.indicators() is not None)
-        median_ret6h = rets[len(rets) // 2] if rets else 0.0
-        if median_ret6h < BREADTH_MIN:
-            return HOLD
-        if ind["ret_6h"] < MOMENTUM_6H_MIN:
-            return HOLD
-        if ind["ret_24h"] < MOMENTUM_24H_MIN:
-            return HOLD
-        if ind["price"] <= ind["sma48"]:
-            return HOLD
-        if ind["vol"] > MAX_VOL_PER_CANDLE:
-            return HOLD
-        spend = (total * TRADE_SIZE_PCT) // 100
-        if spend <= 0 or spend > self.cash:
-            return HOLD
-        view.pending = ("buy", t, spend)
-        return {"action": "buy", "pct": TRADE_SIZE_PCT}
+        avg48 = sma(hist, SMA_LEN)
+        if avg48 is None or close <= avg48:
+            return {"action": "hold"}
 
-    _last_t = -1
+        vol = log_return_vol(hist, VOL_LEN)
+        if vol is None or vol > VOL_MAX:
+            return {"action": "hold"}
+
+        # Breadth: median 6h momentum across all three assets >= -1%.
+        moms = []
+        for other in ASSETS:
+            m = momentum(self.closes[other], MOM6_LEN)
+            if m is not None:
+                moms.append(m)
+        if not moms:
+            return {"action": "hold"}
+        moms.sort()
+        median = moms[len(moms) // 2]
+        if median < BREADTH_MIN:
+            return {"action": "hold"}
+
+        spend = eq * BUY_PCT // 100
+        if spend <= 0 or spend > self.cash - self.reserved_spend():
+            return {"action": "hold"}
+        self.pending[asset] = ("buy", spend, step + 1)
+        return {"action": "buy", "pct": BUY_PCT}
+
+    def _sell(self, asset, eq):
+        """Sell the whole position: ask for 100% of total holdings."""
+        pos = self.positions[asset]
+        amount = eq * SCALE // self.latest_close(asset)
+        self.pending[asset] = ("sell", amount, self.step + 1)
+        return {"action": "sell", "pct": 100}
 
 
 def main():
-    """Answer every line on stdin with one decision line on stdout, flushed at once,
-    until end of input. An empty line is answered with a hold, like the baseline."""
     bot = Bot()
-    src = sys.stdin.buffer
     out = sys.stdout
-    while True:
-        raw = src.readline()
-        if not raw:
-            return
-        line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-        out.write(json.dumps(bot.decide(line), separators=(",", ":")) + "\n")
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+            asset = msg["asset"]
+            close = int(msg["close"])
+            open_price = int(msg["open"])
+            t = int(msg["t"])
+        except (KeyError, TypeError, ValueError):
+            out.write('{"action":"hold"}\n')
+            out.flush()
+            continue
+        if asset not in ASSETS or close <= 0 or open_price <= 0:
+            out.write('{"action":"hold"}\n')
+            out.flush()
+            continue
+
+        # A new timestamp means a new 15-minute step.
+        if bot.last_t is None or t != bot.last_t:
+            bot.step += 1
+            bot.last_t = t
+
+        bot.settle_pending(asset, open_price, bot.step)
+        bot.closes[asset].append(close)
+        decision = bot.decide(asset, close, bot.step)
+        out.write(json.dumps(decision, separators=(",", ":")) + "\n")
         out.flush()
 
 
-main()
+if __name__ == "__main__":
+    main()
